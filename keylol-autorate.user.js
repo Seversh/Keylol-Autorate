@@ -1,13 +1,12 @@
 // ==UserScript==
 // @name         Keylol-Autorate
 // @namespace    Keylol
-// @include      https://keylol.com/forum.php
-// @include      https://keylol.com/
+// @match        https://keylol.com/*
 // @require      https://code.jquery.com/jquery-3.5.1.min.js#sha256-9/aliU8dGd2tb6OSsuzixeV4y/faTqgFtohetphbbj0=
-// @version      1.2.6-DreamNya
+// @version      1.2.7
 // @icon         https://raw.githubusercontent.com/DreamNya/Keylol-Autorate/DreamNya-patch-1/img/konoha.png
-// @downloadURL	 https://github.com/DreamNya/Keylol-Autorate/raw/DreamNya-patch-1/keylol-autorate.user.js
-// @updateURL	 https://github.com/DreamNya/Keylol-Autorate/raw/DreamNya-patch-1/keylol-autorate.user.js
+// @downloadURL  https://raw.githubusercontent.com/Seversh/Keylol-Autorate/DreamNya-patch-1/keylol-autorate.user.js
+// @updateURL    https://raw.githubusercontent.com/Seversh/Keylol-Autorate/DreamNya-patch-1/keylol-autorate.user.js
 // @description  Keylol forum autorate tool
 // @author       DreamNya
 // @grant        unsafeWindow
@@ -20,7 +19,14 @@
 // @run-at       document-end
 // ==/UserScript==
 const update_logs=
-`13.version 1.2.6-DreamNya(2021-1-15)
+`14.version 1.2.7(2026-12-25 兼容性修复)
+a.修复没有符合“已加体力/全部体力”格式的收藏时，读取收藏说明导致 undefined.quote 崩溃的问题
+b.没有有效收藏目标时给出清晰的设置提示，并正常清理运行状态与冷却时间
+c.脚本改为在 keylol.com 全站生效，帖子页、板块页等页面也可以看到并使用 Autorate 按钮
+d.优化登录 UID、用户组、评分响应与收藏说明的解析，兼容当前论坛页面
+e.自动更新地址更换为当前维护仓库，避免被原仓库的旧版本覆盖
+
+13.version 1.2.6-DreamNya(2021-1-15)
 a.优化部分提示
 b.优化面板按钮，归集同类功能按钮
 c.优化面板位置，现在默认为相对浏览器水平居中、垂直居中
@@ -109,7 +115,7 @@ a.增加存储debug信息开关。目前需要手动删除debug注释(暂无计�
 b.uid体力加完后一段时间自动清理(暂无计划更新)
 c.每次增加体力前获取一次体力信息(因功能取舍/逻辑问题更新推迟)
 `
-const version="1.2.6-DreamNya"
+const version="1.2.7"
 
 let Autotime = GM_getValue('Autotime',1000); //自定义体力冷却倒计时刷新周期，单位毫秒，0为关闭显示。
 let HideAutoRate = GM_getValue('HideAutoRate',false); //显示体力冷却时是否隐藏Autorate文字 true:hh:mm:ss / false:Autorate hh:mm:ss
@@ -124,10 +130,12 @@ let debug = GM_getValue('debug_mode',false); //临时
 
 (function() {
     'use strict';
-    const $ = unsafeWindow.jQuery
+    const $ = unsafeWindow.jQuery || unsafeWindow.$ || jQuery
     const homePage = "https://keylol.com/"
-    const selfUid = $("li.dropdown").find("a").attr("href").split("-")[1]
-    const formHash = $("[name=formhash]").val()
+    const uidHref = $("li.dropdown a[href*='suid-']").attr("href") || ""
+    const rawUid = unsafeWindow.discuz_uid || uidHref.split("-")[1] || ""
+    const selfUid = (rawUid && String(rawUid) !== "0") ? String(rawUid).trim() : ""
+    const formHash = $("[name=formhash]").val() || unsafeWindow.formhash || ""
     const init = GM_getValue('Ratetime')
     const init_time = new Date().getTime()
     const uuid = random_uuid() //脚本运行标识符
@@ -138,6 +146,11 @@ let debug = GM_getValue('debug_mode',false); //临时
     let running = false
 
     console.log(getDate()+" Autorate "+version)
+
+    if (!selfUid || !formHash) { //未登录页面不执行，避免在登录页等页面误弹提示
+        console.warn("Keylol-Autorate: 当前页面未登录或缺少 formhash，脚本不执行。")
+        return
+    }
 
     if (init){ //初始化倒计时
         var Cooldown=init+86400000+delay-init_time //获取体力冷却时间
@@ -239,7 +252,8 @@ let debug = GM_getValue('debug_mode',false); //临时
             "52": { step: 0, max:0},
         }
         return Promise.all([xhrAsync(`suid-${uid}`), getUserScore()]).then((results) => {
-            let gid = $("li:contains('用户组')", results[0].response).find("a").attr("href").split("=").pop()
+            let gidHref = $("li:contains('用户组')", results[0].response).find("a").attr("href") || ""
+            let gid = gidHref.split("=").pop()
             let credits = creditBox[gid] || { step: 4, max:15}
             credits.total = results[1]
             return credits
@@ -253,7 +267,7 @@ let debug = GM_getValue('debug_mode',false); //临时
             if (cs.length === 0) { break }
             else {
                 cs.each(function () {
-                    let quote = formatQuote($("span.favorite_quote.xi1", this).text())
+                    let quote = formatQuote($("span.favorite_quote", this).text())
                     if (quote) {
                         collections.push({favid: $(this).attr("id").split("_").pop(),
                                           uid: $("[href^='suid']", this).attr("href").split("-").pop(),
@@ -301,8 +315,9 @@ let debug = GM_getValue('debug_mode',false); //临时
 
     }
     function formatQuote(quote, addend=0) {
+        quote = String(quote == null ? "" : quote).trim()
         let quote_num = quote.match(/\d+/g)
-        if (/^\d+\/\d+$/.test(quote) && parseInt(quote_num[0]) < parseInt(quote_num[1])) {
+        if (quote_num && /^\d+\/\d+$/.test(quote) && parseInt(quote_num[0]) < parseInt(quote_num[1])) {
             return [(parseInt(quote_num[0]) + parseInt(addend)).toString() + '/' + quote_num[1].toString(), (parseInt(quote_num[1]) - parseInt(quote_num[0]) - parseInt(addend))]
         }
     }
@@ -324,18 +339,19 @@ let debug = GM_getValue('debug_mode',false); //临时
         formData.append("score1", score)
         formData.append("reason", reason)
         return xhrAsync(`forum.php?mod=misc&action=rate&ratesubmit=yes&infloat=yes&inajax=1`, "POST", formData).then((res) => {
-            if (res.responseText.indexOf('succeedhandle_rate') !== -1) {
+            const text = res.responseText || ""
+            if (text.indexOf('succeedhandle_rate') !== -1) {
                 return ('successful')
-            } else if (res.responseText.indexOf('errorhandle_rate') && res.responseText.indexOf('24 小时评分数超过限制') !== -1) {
+            } else if (text.indexOf('24 小时评分数超过限制') !== -1) {
                 return ('exceeded')
-            } else if (res.responseText.indexOf('errorhandle_rate') && res.responseText.indexOf('您不能对同一个帖子重复评分') !== -1) {
+            } else if (text.indexOf('您不能对同一个帖子重复评分') !== -1) {
                 return ('failed')
-            } else if (res.responseText.indexOf('errorhandle_rate') && res.responseText.indexOf('该帖子已无法评分') !== -1) {
-                console.log(`tid:${tid} pid:${pid} 该帖子已无法评分： `+res.responseText)
+            } else if (text.indexOf('该帖子已无法评分') !== -1) {
+                console.log(`tid:${tid} pid:${pid} 该帖子已无法评分： `+text)
                 return ('expired')
             } else {
                 console.log(res)
-                console.log("未知错误，可反馈给脚本作者："+res.responseText)
+                console.log("未知错误，可反馈给脚本作者："+text)
                 return ('Unknown')
             }
         })
@@ -371,7 +387,7 @@ let debug = GM_getValue('debug_mode',false); //临时
         let fine=true
         let 本次应加体力数=itemScores[1]
         let 本次实加体力数=0
-        let 加体力前记录=itemScores[0][0].quote
+        let 加体力前记录=itemScores[0][0]?itemScores[0][0].quote:''
         let 加体力后记录
         GM_setValue(getDate()+' normal main',version)
         status = GM_getValue('Status',"Off") //检测加体力状态 防止重复运行
@@ -380,7 +396,7 @@ let debug = GM_getValue('debug_mode',false); //临时
             if (itemScores[0].length === 0) {
                 Cooldown=undefined
                 GM_deleteValue('Ratetime')
-                message.push('未找到正确格式的收藏帖子！\n冷却时间已清除，待体力冷却完毕后，请手动运行脚本初始冷却时间。')
+                message.push('未找到正确格式的收藏帖子！\n请先收藏目标用户的任意帖子，并把“收藏说明”按“已加体力/全部体力”格式填写，例如：0/100\n设置完成后打开 Autorate 面板点击“手动执行脚本”。\n冷却时间已清除。')
                 GM_setValue(getDate()+' result','未找到正确格式的收藏帖子！')
             }
             while (itemScores[0].length >0){
@@ -620,8 +636,14 @@ let debug = GM_getValue('debug_mode',false); //临时
             views_Timer =null
         } else {
             ++views_times
-            if(views_times==10){
-                alert("Error\n脚本已运行超过10秒，Autorate按钮初始化失败。\n建议刷新页面。")
+            if(views_times>=10){
+                clearInterval(views_Timer)
+                views_Timer = null
+                if (location.pathname === '/' || location.pathname === '/forum.php') {
+                    alert("Error\n脚本已运行超过10秒，Autorate按钮初始化失败。\n建议刷新页面。")
+                } else {
+                    console.warn("Keylol-Autorate: 当前页面未找到 #nav-user-action-bar，Autorate按钮未初始化。")
+                }
             }
         }
     }
